@@ -1,0 +1,484 @@
+import yfinance as yf
+import pandas_datareader.data as web
+import pandas as pd
+import numpy as np
+import scipy.stats as stats
+from statsmodels.tsa.stattools import adfuller, kpss
+!pip install arch
+from arch.unitroot import PhillipsPerron
+
+# DATA Preprocessing
+
+
+# ---------------------------------------------------------
+# 1. Fetch S&P 500 Data (Nominal)
+# ---------------------------------------------------------
+start_date = '1985-01-01'
+end_date = '2025-12-31'
+
+# Fetching the adjusted close price for S&P 500 (^GSPC)
+sp500_nom = yf.download('^GSPC', start=start_date, end=end_date, interval='1mo')['Close'] # Changed 'Adj Close' to 'Close'
+sp500_nom.index = sp500_nom.index.to_period('M').to_timestamp() # Standardize index to Start-of-Month
+
+# ---------------------------------------------------------
+# 2. Load and Clean the GPR Dataset
+# ---------------------------------------------------------
+# Load your cleaned GPR file
+gpr_df = pd.read_excel('GPR(clean).xls', sheet_name='Sheet1') # Changed to pd.read_excel
+
+# The 'month' column is already in datetime format after pd.read_excel, so direct assignment is sufficient
+gpr_df['Date'] = gpr_df['month']
+
+# Clean up and index by Date
+gpr_clean = gpr_df[['Date', 'GPR']].set_index('Date')
+gpr_clean.index = gpr_clean.index.to_period('M').to_timestamp()
+
+# ---------------------------------------------------------
+# 3. Load and Clean the Gold Dataset (Nominal)
+# ---------------------------------------------------------
+# Load the file, skipping the unit row '($/troy oz)'
+gold_df = pd.read_excel('Gold.xlsx', sheet_name='Monthly Prices').iloc[1:].copy() # Changed to pd.read_excel and updated filename/sheet_name
+
+# Rename columns for ease of use
+gold_df.columns = ['DateString', 'Gold_Nominal']
+
+# Convert '1985M01' format to standard datetime
+gold_df['Date'] = pd.to_datetime(gold_df['DateString'], format='%YM%m') # e.g. 1985M01
+
+# Convert Gold prices to numeric (they load as strings initially)
+gold_df['Gold_Nominal'] = pd.to_numeric(gold_df['Gold_Nominal'])
+
+# Clean up and index by Date
+gold_clean = gold_df[['Date', 'Gold_Nominal']].set_index('Date')
+gold_clean.index = gold_clean.index.to_period('M').to_timestamp()
+
+# ---------------------------------------------------------
+# 4. Merge All Data Together
+# ---------------------------------------------------------
+# Combine S&P500, Gold, and GPR into a single DataFrame
+# sp500_nom is already a DataFrame with one column, so rename its column directly.
+df_master = sp500_nom.rename(columns={sp500_nom.columns[0]: 'SP500_Nominal'})
+df_master = df_master.join([gold_clean, gpr_clean]).dropna()
+
+print(df_master.head())
+print("\nLatest Data Point:")
+print(df_master.tail(1))
+
+# CPI
+
+
+import pandas_datareader.data as web
+import pandas as pd
+import numpy as np
+
+# ---------------------------------------------------------
+# 1. Fetch CPI Data from FRED
+# ---------------------------------------------------------
+# 'CPIAUCSL' is the Consumer Price Index for All Urban Consumers
+start_date = '1985-01-01'
+end_date = '2025-12-31'
+cpi = web.DataReader('CPIAUCSL', 'fred', start_date, end_date)
+
+# Standardize the CPI index to match our df_master Start-of-Month format
+cpi.index = cpi.index.to_period('M').to_timestamp()
+
+# ---------------------------------------------------------
+# 2. Merge CPI with your Master DataFrame
+# ---------------------------------------------------------
+# Assuming df_master is the dataframe from the previous step
+df_master = df_master.join(cpi).dropna()
+
+# Rename for clarity
+df_master.rename(columns={'CPIAUCSL': 'CPI'}, inplace=True)
+
+print(df_master.head())
+print("\nLatest Data Point:")
+print(df_master.tail(1))
+
+df_master = df_master.loc[:, ~df_master.columns.duplicated()]
+
+# Display the columns to verify
+print(df_master.columns)
+
+print(df_master.head())
+print("\nLatest Data Point:")
+print(df_master.tail(1))
+
+# Deflating By CPI
+
+
+# ---------------------------------------------------------
+# 3. Deflate Nominal Values to Real Values
+# ---------------------------------------------------------
+# Anchor to the very first month (January 1985)
+base_cpi = df_master['CPI'].iloc[0]
+
+# Apply the deflation formula
+df_master['SP500_Real'] = (df_master['SP500_Nominal'] / df_master['CPI']) * base_cpi
+df_master['Gold_Real'] = (df_master['Gold_Nominal'] / df_master['CPI']) * base_cpi
+
+print(df_master.head())
+print("\nLatest Data Point:")
+print(df_master.tail(1))
+
+
+
+# Log Returns
+
+
+import warnings
+
+# ---------------------------------------------------------
+# 2. Apply Paper's Log Return Formula (r_t = log(Pt/Pt-1) * 100)
+# ---------------------------------------------------------
+returns = pd.DataFrame({
+    'S&P500': np.log(df_master['SP500_Real'] / df_master['SP500_Real'].shift(1)) * 100,
+    'GOLD': np.log(df_master['Gold_Real'] / df_master['Gold_Real'].shift(1)) * 100,
+    'GPR': np.log(df_master['GPR'] / df_master['GPR'].shift(1)) * 100
+}).dropna()
+
+# Save returns to CSV
+returns.to_csv("returns.csv")
+
+# ---------------------------------------------------------
+# 3. Calculate Summary Statistics
+# ---------------------------------------------------------
+stats_dict = {}
+
+for col in returns.columns:
+    series = returns[col]
+
+    # Core Distribution Stats
+    mean = series.mean()
+    var = series.var()
+    skew = series.skew()
+    kurtosis = series.kurtosis() # pandas natively calculates 'excess' kurtosis
+
+    # Jarque-Bera Normality Test
+    jb_stat, jb_pval = stats.jarque_bera(series)
+
+    # Unit Root & Stationarity Tests
+    # 1. Augmented Dickey-Fuller (ADF)
+    adf_stat = adfuller(series, autolag='AIC')[0]
+
+    # 2. KPSS Test
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        kpss_stat = kpss(series, regression='c', nlags='auto')[0]
+
+    # 3. Phillips-Perron (PP) Test
+    pp_stat = PhillipsPerron(series).stat
+
+    # Store in dictionary
+    stats_dict[col] = {
+        'Mean': round(mean, 3),
+        'Variance': round(var, 3),
+        'Skewness': round(skew, 3),
+        'Excess Kurtosis': round(kurtosis, 3),
+        'J-B Normality': round(jb_stat, 2),
+        'ADF': round(adf_stat, 3),
+        'KPSS': round(kpss_stat, 3),
+        'PP': round(pp_stat, 3)
+    }
+
+# Convert to DataFrame
+summary_df = pd.DataFrame(stats_dict)
+
+# ---------------------------------------------------------
+# 4. Export to CSV
+# ---------------------------------------------------------
+file_name = "Summary_Statistics_1985_2025.csv"
+summary_df.to_csv(file_name)
+
+print("Summary Statistics Generated Successfully:\n")
+print(summary_df)
+print(f"\nResults saved to '{file_name}'")
+
+import matplotlib.pyplot as plt
+
+# Define the date range for the plot
+start_plot_date = '1985-01-01'
+end_plot_date = '2005-12-31'
+
+# Filter the returns DataFrame for the specified period
+returns_filtered = returns.loc[start_plot_date:end_plot_date]
+
+# Create a figure and a set of subplots
+fig, ax1 = plt.subplots(figsize=(15, 8))
+
+# Plot S&P 500 and Gold Returns on the primary y-axis (ax1)
+ax1.plot(returns_filtered.index, returns_filtered['S&P500'], label='S&P 500 Returns', color='blue', alpha=0.7)
+ax1.plot(returns_filtered.index, returns_filtered['GOLD'], label='Gold Returns', color='orange', alpha=0.7)
+ax1.set_xlabel('Date')
+ax1.set_ylabel('Monthly Returns (%)', color='black')
+ax1.tick_params(axis='y', labelcolor='black')
+ax1.set_title(f'Gold and S&P 500 Returns with GPR and Volatility Events ({start_plot_date} to {end_plot_date})')
+
+# Create a second y-axis for GPR
+ax2 = ax1.twinx()
+ax2.plot(returns_filtered.index, returns_filtered['GPR'], label='GPR Index', color='red', linestyle='--', alpha=0.5)
+ax2.set_ylabel('GPR Index', color='red')
+ax2.tick_params(axis='y', labelcolor='red')
+
+# Add vertical lines for periods of high volatility
+volatility_events = {
+    'Gulf War': '1990-10-01',
+    '9/11': '2001-09-01',
+    'Iraq War': '2003-03-01',
+    'Global Financial Crisis': '2008-09-01',
+    'Eurozone Crisis': '2010-05-01',
+    'COVID-19 Pandemic': '2020-03-01',
+    'Russia-Ukraine War': '2022-02-01'
+}
+
+for event, date_str in volatility_events.items():
+    date = pd.Timestamp(date_str)
+    # Only add event lines if they fall within the filtered date range
+    if start_plot_date <= date_str <= end_plot_date and date in returns_filtered.index:
+        ax1.axvline(date, color='grey', linestyle=':', lw=1, label=event if event == '9/11' else "_nolegend_") # Only label one to avoid too many legend entries
+        ax1.text(date, ax1.get_ylim()[1] * 0.95, event, rotation=90, verticalalignment='top', horizontalalignment='left', color='dimgray', fontsize=9)
+
+# Add legends
+handles1, labels1 = ax1.get_legend_handles_labels()
+handles2, labels2 = ax2.get_legend_handles_labels()
+ax1.legend(handles1 + handles2, labels1 + labels2, loc='upper left')
+
+plt.grid(True)
+plt.tight_layout()
+plt.show()
+
+# Univariate GARCH(1,1)
+
+
+import pandas as pd
+from arch import arch_model
+import matplotlib.pyplot as plt
+
+# 1. Load the Data
+# Ensure your CSV has columns like 'Date', 'SP500_Return', 'Gold_Return'
+df = pd.read_csv('returns.csv')
+df['Date'] = pd.to_datetime(df['Date'])
+df.set_index('Date', inplace=True)
+
+# Drop any NaN values that might cause the optimizer to fail
+df = df.dropna()
+
+print("Fitting S&P 500 GARCH(1,1) Model...")
+# 2. Fit Univariate GARCH(1,1) for S&P 500
+# rescale=False prevents the package from auto-scaling the returns,
+# but if your optimizer fails to converge, change to rescale=True.
+sp500_model = arch_model(df['S&P500'], mean='Constant', vol='Garch', p=1, q=1, rescale=False)
+sp500_results = sp500_model.fit(disp='off')
+
+print("Fitting Gold GARCH(1,1) Model...")
+# 3. Fit Univariate GARCH(1,1) for Gold
+gold_model = arch_model(df['GOLD'], mean='Constant', vol='Garch', p=1, q=1, rescale=False)
+gold_results = gold_model.fit(disp='off')
+
+# 4. Extract Conditional Volatilities (The 'h' from the paper's formulas)
+df['SP500_Vol'] = sp500_results.conditional_volatility
+df['Gold_Vol'] = gold_results.conditional_volatility
+
+# 5. Extract Standardized Residuals (Crucial for Phase 3's DCC formulation)
+# Formula: standard residual = residual / conditional volatility
+df['SP500_Std_Resid'] = sp500_results.resid / df['SP500_Vol']
+df['Gold_Std_Resid'] = gold_results.resid / df['Gold_Vol']
+
+# 6. Presentation Visual: Plotting the Volatilities
+plt.figure(figsize=(12, 6))
+plt.plot(df.index, df['SP500_Vol'], label='S&P 500 Volatility', color='blue', alpha=0.7)
+plt.plot(df.index, df['Gold_Vol'], label='Gold Volatility', color='orange', alpha=0.9)
+
+# Optional: Add vertical lines for major geopolitical events if your dates align
+# plt.axvline(pd.to_datetime('2001-09-11'), color='red', linestyle='--', label='9/11 Attacks')
+
+plt.title('Conditional Volatility of S&P 500 and Gold (GARCH 1,1)')
+plt.ylabel('Volatility')
+plt.xlabel('Date')
+plt.legend()
+plt.grid(True, alpha=0.3)
+plt.tight_layout()
+plt.show()
+
+# Display the prepared dataset ready for Phase 3
+print(df[['SP500_Std_Resid', 'Gold_Std_Resid', 'SP500_Vol', 'Gold_Vol']].head())
+
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+
+# Assuming 'df' is the dataframe from Phase 2 containing:
+# 'SP500_Std_Resid', 'Gold_Std_Resid', and 'GPR_Growth' (from your CSV)
+
+print("Calculating Dynamic Conditional Correlation (Proxy)...")
+
+# 1. Define a rolling window (e.g., 6 months).
+# If your data is monthly, window=6. If daily, window=126 (approx 6 months).
+# Assuming monthly data based on the research paper's context.
+window_size = 6
+
+# 2. Calculate the rolling dynamic correlation on the STANDARDIZED residuals
+# This isolates the correlation structure from the individual volatilities
+df['Dynamic_Correlation'] = df['SP500_Std_Resid'].rolling(window=window_size).corr(df['Gold_Std_Resid'])
+
+# Alternatively, for a smoother, more "GARCH-like" approach, you can use EWMA (Exponentially Weighted)
+# df['Dynamic_Correlation'] = df['SP500_Std_Resid'].ewm(span=window_size).corr(df['Gold_Std_Resid'])
+
+# Drop the initial NaN values generated by the rolling window
+df_plot = df.dropna(subset=['Dynamic_Correlation', 'GPR']) # Replace 'GPR' with your actual GPR column name
+
+# 3. Presentation Visual: The "Dynamic Correlation" Chart
+# This chart is the core of the paper's findings. We want to show how correlation
+# changes when Geopolitical Risk (GPR) spikes.
+
+fig, ax1 = plt.subplots(figsize=(14, 7))
+
+# Plot the Dynamic Correlation on the left Y-axis
+color = 'tab:blue'
+ax1.set_xlabel('Date', fontweight='bold')
+ax1.set_ylabel('Dynamic Correlation (Gold vs S&P 500)', color=color, fontweight='bold')
+ax1.plot(df_plot.index, df_plot['Dynamic_Correlation'], color=color, linewidth=2, label='Dynamic Correlation')
+ax1.tick_params(axis='y', labelcolor=color)
+ax1.axhline(0, color='black', linewidth=1, linestyle='--') # Add a zero line for reference
+
+# Create a second Y-axis for the GPR Index
+ax2 = ax1.twinx()
+color = 'tab:red'
+ax2.set_ylabel('Geopolitical Risk (GPR) Index / Growth', color=color, fontweight='bold')
+# Replace 'GPR' with the exact column name from your CSV
+ax2.plot(df_plot.index, df_plot['GPR'], color=color, linewidth=1.5, alpha=0.6, label='GPR Index')
+ax2.tick_params(axis='y', labelcolor=color)
+
+# Optional: Highlight periods of extreme negative correlation
+# Fill the area where correlation drops below -0.2 (indicating strong safe-haven behavior)
+ax1.fill_between(df_plot.index, 0, df_plot['Dynamic_Correlation'],
+                 where=(df_plot['Dynamic_Correlation'] < -0.2),
+                 color='green', alpha=0.3, label='Strong Safe Haven Effect')
+
+fig.suptitle('Dynamic Correlation vs. Geopolitical Risk', fontsize=16, fontweight='bold')
+fig.tight_layout()
+plt.grid(True, alpha=0.2)
+plt.show()
+
+import pandas as pd
+
+# Assuming you have already run the Phase 2 code and have:
+# sp500_results and gold_results
+
+def create_estimates_table(results, model_name):
+    """Extracts parameters, standard errors, t-stats, and p-values into a DataFrame"""
+    # Extract the parameters summary
+    params = results.params
+    pvalues = results.pvalues
+    std_err = results.std_err
+
+    # Create a formatted dataframe
+    df_estimates = pd.DataFrame({
+        'Coefficient': params,
+        'Std. Error': std_err,
+        'p-value': pvalues
+    })
+
+    # Add a column for significance stars (like the paper does)
+    def assign_stars(p):
+        if p < 0.01: return '***'
+        elif p < 0.05: return '**'
+        elif p < 0.10: return '*'
+        return ''
+
+    df_estimates['Significance'] = df_estimates['p-value'].apply(assign_stars)
+
+    # Format the numbers to 4 decimal places for presentation
+    df_estimates['Coefficient'] = df_estimates['Coefficient'].apply(lambda x: f"{x:.4f}")
+    df_estimates['p-value'] = df_estimates['p-value'].apply(lambda x: f"{x:.4f}")
+
+    # Prepend the model name to the index for multi-index appearance
+    df_estimates.index = pd.MultiIndex.from_product([[model_name], df_estimates.index])
+
+    return df_estimates
+
+# Create tables for both models
+sp500_table = create_estimates_table(sp500_results, 'S&P 500 GARCH(1,1)')
+gold_table = create_estimates_table(gold_results, 'Gold GARCH(1,1)')
+
+# Combine them into one master table
+master_estimates_table = pd.concat([sp500_table, gold_table])
+
+print("TABLE OF ESTIMATES")
+print("-" * 50)
+print(master_estimates_table)
+
+# Optional: Export to CSV to easily copy-paste into PowerPoint or Excel
+master_estimates_table.to_csv('Model_Estimates_Table.csv')
+
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+
+# Assuming 'df' contains the outputs from Phase 2 and Phase 3:
+# 'SP500_Vol', 'Gold_Vol', 'Dynamic_Correlation', and 'GPR'
+
+print("--- STARTING PHASE 4: HEDGING & PORTFOLIO WEIGHTS ---")
+
+# 1. Calculate Variances and Covariance
+# Volatility from GARCH is standard deviation, so we square it to get variance
+df['SP500_Var'] = df['SP500_Vol'] ** 2
+df['Gold_Var'] = df['Gold_Vol'] ** 2
+
+# Covariance = Correlation * StdDev(X) * StdDev(Y)
+df['Covariance'] = df['Dynamic_Correlation'] * df['SP500_Vol'] * df['Gold_Vol']
+
+# 2. Calculate the Hedge Ratio
+# Formula: Hedging a long position in Gold with a short position in S&P 500
+# HR = Covariance(Gold, SP500) / Variance(SP500)
+df['Hedge_Ratio'] = df['Covariance'] / df['SP500_Var']
+
+# 3. Calculate Optimal Portfolio Weights (w)
+# Formula: Weight of Gold in a $1 portfolio of Gold and S&P 500 to minimize risk
+# W_gold = (Var(SP500) - Cov(Gold, SP500)) / (Var(Gold) + Var(SP500) - 2*Cov(Gold, SP500))
+df['Weight_Gold'] = (df['SP500_Var'] - df['Covariance']) / (df['Gold_Var'] + df['SP500_Var'] - 2 * df['Covariance'])
+
+# Apply bounds: Weights cannot be less than 0 or greater than 1 (no short selling constraint)
+df['Weight_Gold'] = df['Weight_Gold'].clip(lower=0, upper=1)
+df['Weight_SP500'] = 1 - df['Weight_Gold']
+
+# 4. Generate Summary Statistics for the Presentation (Replicating Tables 9 & 10)
+print("\n--- HEDGE RATIO SUMMARY ---")
+print(f"Mean: {df['Hedge_Ratio'].mean():.3f}")
+print(f"Min:  {df['Hedge_Ratio'].min():.3f}")
+print(f"Max:  {df['Hedge_Ratio'].max():.3f}")
+
+print("\n--- PORTFOLIO WEIGHTS SUMMARY (Gold Allocation) ---")
+print(f"Mean: {df['Weight_Gold'].mean():.3f}")
+print(f"Min:  {df['Weight_Gold'].min():.3f}")
+print(f"Max:  {df['Weight_Gold'].max():.3f}")
+
+# Drop NaNs for a clean plot
+df_plot = df.dropna(subset=['Weight_Gold', 'GPR'])
+
+# 5. Presentation Visual: Optimal Portfolio Weights over Time
+# Replicates Figure 6 from the research paper
+fig, ax1 = plt.subplots(figsize=(14, 7))
+
+# Plot the Gold Weight on the left Y-axis
+color = 'black'
+ax1.set_xlabel('Date', fontweight='bold')
+ax1.set_ylabel('Optimal Weight of Gold (0 to 1)', color=color, fontweight='bold')
+ax1.plot(df_plot.index, df_plot['Weight_Gold'], color=color, linewidth=1.5, label='Optimal Gold Weight')
+ax1.tick_params(axis='y', labelcolor=color)
+ax1.set_ylim(0, 1.1)
+
+# Create a second Y-axis for the GPR Index
+ax2 = ax1.twinx()
+color = 'tab:blue'
+ax2.set_ylabel('Geopolitical Risk (GPR) Index', color=color, fontweight='bold')
+ax2.plot(df_plot.index, df_plot['GPR'], color=color, linewidth=1, alpha=0.5, label='GPR Index')
+ax2.tick_params(axis='y', labelcolor=color)
+
+# Optional: Add horizontal line at the historical average weight for reference
+ax1.axhline(df['Weight_Gold'].mean(), color='gray', linestyle='--', alpha=0.7, label=f"Average Allocation ({df['Weight_Gold'].mean():.2f})")
+
+fig.suptitle('Optimal Portfolio Weights vs Geopolitical Risk', fontsize=16, fontweight='bold')
+fig.tight_layout()
+plt.grid(True, alpha=0.2)
+plt.show()
